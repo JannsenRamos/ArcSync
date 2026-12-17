@@ -82,7 +82,8 @@ When you say "login", we search for:
 ## 🚀 Quick Start
 
 ### Prerequisites
-- Python 3.8+
+- Python 3.10+
+- Node.js 20+ (for the web UI)
 - IBM Cloud account with Watsonx access
 - IBM API key and Project ID
 
@@ -100,6 +101,7 @@ python -m venv .venv
 
 # 3. Install dependencies
 pip install -r requirements.txt
+npm install --prefix web
 
 # 4. Configure credentials
 cp .env.example .env
@@ -117,24 +119,31 @@ WATSONX_URL=https://us-south.ml.cloud.ibm.com
 
 ### Run the Application
 
-**Local Development:**
+**Local Development** (two terminals):
 ```bash
-# Start the FastAPI server
-python static/server.py
-# Open http://localhost:8000
+# Terminal 1: the API on port 8000
+uvicorn static.server:app --reload
+
+# Terminal 2: the React UI with hot reload; it forwards /api to port 8000
+npm run dev --prefix web
+# Open http://localhost:5173
 ```
 
-Or with hot-reloading:
+Or one server: build the UI once with `npm run build --prefix web`, then `uvicorn static.server:app` serves it at http://localhost:8000.
+
+### Run the Tests
+
 ```bash
-uvicorn static.server:app --reload
-# Open http://localhost:8000
+pip install -r requirements-dev.txt
+pytest tests/test_api_bugs.py     # API regression tests (offline, no IBM keys needed)
+npm test --prefix web             # UI tests
 ```
 
 ---
 
 ## 🌐 Deploy to Vercel
 
-ArcSync is deployed on Vercel as a serverless Python application.
+ArcSync is deployed on Vercel: the React UI in `web/` is built into `public/` and served from the CDN, and the FastAPI app in `api/index.py` runs as a serverless Python function for `/api`. Both are configured in `vercel.json`.
 
 **Quick Deploy Steps:**
 1. Push your code to GitHub
@@ -160,7 +169,7 @@ ArcSync supports uploading your own repositories for analysis!
 **Alternative (local only):** Manually copy your repo to `test_repos/` directory:
 ```bash
 cp -r /path/to/your/repo test_repos/my-project
-python static/server.py
+uvicorn static.server:app --reload
 ```
 
 ---
@@ -277,10 +286,12 @@ arcsync/
 │   └── watsonx_client.py
 ├── sample_repos/        # Test repositories
 │   └── ecommerce-api/   # Sample Node.js API
-├── static/              # Web UI & FastAPI server
-│   ├── index.html       # Frontend interface
-│   ├── script.js        # Frontend logic
+├── web/                 # React + TypeScript UI (Vite)
+│   └── src/             # App, components, tests
+├── static/
 │   └── server.py        # FastAPI application
+├── api/index.py         # Vercel entry point for the API
+├── tests/               # API tests
 ├── vercel.json          # Vercel deployment config
 ├── requirements.txt     # Python dependencies
 └── .env.example         # Configuration template

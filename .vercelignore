@@ -60,3 +60,6 @@ output_templates/
 *.tmp
 *.bak
 *.zip
+# Frontend sources are built on Vercel; never upload local installs
+web/node_modules/
+web/dist/

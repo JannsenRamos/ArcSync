@@ -142,3 +142,14 @@ output_templates/*.docx
 
 # Test repositories (user-added repos for testing)
 test_repos/
+
+# Local tooling output
+.playwright-mcp/
+.impeccable/shots/
+.impeccable/review/
+.impeccable/mocks/
+uploaded_repos/repo_*
+
+# Frontend build output (Vercel builds web/ into public/)
+public/
+.impeccable/questions/
