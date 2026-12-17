@@ -143,7 +143,7 @@ npm test --prefix web             # UI tests
 
 ## 🌐 Deploy to Vercel
 
-ArcSync is deployed on Vercel: the React UI in `web/` is built into `public/` and served from the CDN, and the FastAPI app in `api/index.py` runs as a serverless Python function for `/api`. Both are configured in `vercel.json`.
+ArcSync is deployed on Vercel: the React UI in `web/` is built into `web/dist`, which the FastAPI app mounts and Vercel serves from its CDN, and the FastAPI app in `api/index.py` runs as a serverless Python function for `/api`. Both are configured in `vercel.json`.
 
 **Quick Deploy Steps:**
 1. Push your code to GitHub

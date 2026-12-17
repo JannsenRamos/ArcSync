@@ -152,6 +152,4 @@ test_repos/
 .impeccable/mocks/
 uploaded_repos/repo_*
 
-# Frontend build output (Vercel builds web/ into public/)
-/public/
 .impeccable/questions/

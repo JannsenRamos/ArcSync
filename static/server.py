@@ -561,11 +561,14 @@ async def delete_uploaded_repo(repo_id: str):
 
 
 # ── Frontend ─────────────────────────────────────────────────────────────────
-# The UI is the React app in web/. On Vercel it is built into public/ and served
-# by the CDN; locally, `npm run build` in web/ lets this server serve it too.
+# The UI is the React app in web/, built into web/dist (`npm run build` in web/).
+# Vercel runs that build and promotes the mounted folder to its CDN; locally the
+# same mount lets this server serve the UI on one port.
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
-FRONTEND_DIR = next((d for d in (ROOT_DIR / "public", ROOT_DIR / "web" / "dist") if (d / "index.html").exists()), None)
+FRONTEND_DIR = ROOT_DIR / "web" / "dist"
+if not (FRONTEND_DIR / "index.html").exists():
+    FRONTEND_DIR = None
 
 if FRONTEND_DIR is not None:
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
