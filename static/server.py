@@ -1,7 +1,7 @@
 from fastapi import FastAPI, HTTPException, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from typing import Optional, List, Dict
 import logging
@@ -9,6 +9,7 @@ import sys
 import os
 import json
 import re
+import io
 import zipfile
 import uuid
 import shutil
@@ -129,6 +130,60 @@ except OSError:
     UPLOAD_DIR = Path("/tmp/uploaded_repos")
     UPLOAD_DIR.mkdir(exist_ok=True)
 
+REPO_ID_RE = re.compile(r"^repo_[0-9a-f]{8}$")
+
+
+def audit_log_dir() -> Path:
+    """Where IBMBobClient writes audit logs (kept in step with ibm_bob_client.py)."""
+    if os.environ.get("VERCEL"):
+        return Path("/tmp/logs/ibm_bob_audit")
+    return Path("logs/ibm_bob_audit")
+
+
+def list_uploaded_repos() -> List[dict]:
+    """Uploaded repos are read from disk so every request (and every serverless
+    instance sharing /tmp) sees the same list."""
+    repos = []
+    if not UPLOAD_DIR.exists():
+        return repos
+    for meta in sorted(UPLOAD_DIR.glob("repo_*.json")):
+        try:
+            info = json.loads(meta.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if Path(info.get("path", "")).is_dir():
+            repos.append(info)
+    return repos
+
+
+def all_repos() -> List[dict]:
+    return SAMPLE_REPOS + list_uploaded_repos()
+
+
+def resolve_known_repo(repo_path: Optional[str]) -> str:
+    """Only analyze repositories the API itself listed; never an arbitrary server path."""
+    repos = all_repos()
+    if not repos:
+        raise HTTPException(status_code=404, detail="No repositories available")
+    if not repo_path:
+        return repos[0]["path"]
+    try:
+        wanted = Path(repo_path).resolve()
+    except (OSError, ValueError):
+        raise HTTPException(status_code=400, detail="Unknown repository")
+    for repo in repos:
+        if Path(repo["path"]).resolve() == wanted:
+            return repo["path"]
+    raise HTTPException(status_code=400, detail="Unknown repository")
+
+
+def _safe_member(name: str) -> bool:
+    """True when a zip member stays inside the extraction folder."""
+    norm = name.replace("\\", "/")
+    if norm.startswith("/") or re.match(r"^[A-Za-z]:", norm):
+        return False
+    return ".." not in norm.split("/")
+
 def detect_repo_name(repo_path: Path) -> str:
     """Detect repository name from package.json, README, or directory name."""
     # Try package.json
@@ -195,7 +250,7 @@ def parse_spec_response(spec_markdown: str) -> dict:
 
     # Extract complexity
     complexity = "5/13"
-    complexity_match = re.search(r'`(\d+)/13`', spec_markdown)
+    complexity_match = re.search(r'`?(\d+)\s*/\s*13`?', spec_markdown)
     if complexity_match:
         complexity = f"{complexity_match.group(1)}/13"
 
@@ -228,16 +283,14 @@ def parse_spec_response(spec_markdown: str) -> dict:
 @app.get("/api/v1/repos")
 async def list_repos():
     """List available repositories to analyze."""
-    return SAMPLE_REPOS
+    return all_repos()
 
 
 @app.get("/api/v1/health", response_model=HealthResponse)
 async def health_check(repo_path: str = None):
     """Health check with repository context information."""
+    repo_path = resolve_known_repo(repo_path)
     try:
-        if repo_path is None:
-            repo_path = SAMPLE_REPOS[0]["path"]
-
         agents = get_agents(repo_path)
         constraints = agents["context"].get_grounding_constraints()
 
@@ -268,7 +321,7 @@ async def generate_specification(request: GenerateRequest):
         if not request.intent or len(request.intent.strip()) < 5:
             raise HTTPException(status_code=400, detail="Intent must be at least 5 characters")
 
-        repo_path = request.repo_path or SAMPLE_REPOS[0]["path"]
+        repo_path = resolve_known_repo(request.repo_path)
         agents = get_agents(repo_path)
         manager = agents["manager"]
 
@@ -319,7 +372,7 @@ async def generate_specification(request: GenerateRequest):
 @app.get("/api/v1/export")
 async def export_audit():
     """Export the IBM Bob session audit log."""
-    log_dir = Path("logs/ibm_bob_audit")
+    log_dir = audit_log_dir()
     if not log_dir.exists():
         raise HTTPException(status_code=404, detail="No audit logs found")
 
@@ -346,133 +399,181 @@ async def export_audit():
     })
 
 
-@app.post("/api/v1/upload-repo")
-async def upload_repository(file: UploadFile = File(...)):
+@app.get("/api/v1/logs/stream")
+async def stream_logs(session_id: str = None):
     """
-    Upload a repository as a ZIP file for analysis.
-    Returns the path to the extracted repository.
+    Stream IBM Bob audit logs in real-time.
+    Returns the latest log entries from the current or specified session.
     """
     try:
-        # Validate file type
-        if not file.filename or not file.filename.endswith('.zip'):
-            raise HTTPException(status_code=400, detail="Only ZIP files are supported")
+        log_dir = audit_log_dir()
         
-        # Validate file size (50MB max)
-        content = await file.read()
-        if len(content) > 50 * 1024 * 1024:
-            raise HTTPException(status_code=400, detail="File too large. Maximum size is 50MB")
+        if not log_dir.exists():
+            return JSONResponse(content={"logs": [], "session_id": None})
         
-        # Generate unique ID
-        repo_id = f"repo_{uuid.uuid4().hex[:8]}"
-        repo_path = UPLOAD_DIR / repo_id
+        # Find the most recent session or use specified session
+        if session_id:
+            log_file = log_dir / f"{session_id}.jsonl"
+            if not log_file.exists():
+                raise HTTPException(status_code=404, detail="Session not found")
+        else:
+            log_files = sorted(log_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+            if not log_files:
+                return JSONResponse(content={"logs": [], "session_id": None})
+            log_file = log_files[0]
+            session_id = log_file.stem
         
-        # Save ZIP temporarily
-        zip_path = UPLOAD_DIR / f"{repo_id}.zip"
-        with open(zip_path, 'wb') as f:
-            f.write(content)
-        
-        # Extract ZIP with security checks
+        # Read log entries
+        logs = []
         try:
-            with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                # Check for path traversal attacks
-                for member in zip_ref.namelist():
-                    if member.startswith('/') or '..' in member:
-                        raise HTTPException(status_code=400, detail="Invalid ZIP file structure")
-                
-                # Extract to repo directory
-                zip_ref.extractall(repo_path)
-        except zipfile.BadZipFile:
-            raise HTTPException(status_code=400, detail="Invalid or corrupted ZIP file")
-        finally:
-            # Clean up ZIP file
-            if zip_path.exists():
-                zip_path.unlink()
+            with open(log_file, 'r') as f:
+                for line in f:
+                    if line.strip():
+                        logs.append(json.loads(line))
+        except Exception as e:
+            logger.error(f"Error reading log file: {e}")
         
-        # Find the actual repo root (handle single-folder ZIPs)
-        subdirs = [d for d in repo_path.iterdir() if d.is_dir()]
-        if len(subdirs) == 1 and not any(repo_path.glob('*.json')):
-            # Move contents up one level
-            temp_dir = repo_path.parent / f"{repo_id}_temp"
-            subdirs[0].rename(temp_dir)
-            shutil.rmtree(repo_path)
-            temp_dir.rename(repo_path)
-        
-        # Detect repo name
-        repo_name = detect_repo_name(repo_path)
-        
-        # Add to global repos list
-        new_repo = {
-            "name": f"📤 {repo_name}",
-            "path": str(repo_path),
-            "description": f"Uploaded repository: {repo_name}",
-            "uploaded": True
-        }
-        
-        logger.info(f"Repository uploaded: {repo_name} at {repo_path}")
-        
-        return new_repo
+        return JSONResponse(content={
+            "logs": logs,
+            "session_id": session_id,
+            "total": len(logs)
+        })
         
     except HTTPException:
         raise
     except Exception as e:
+        logger.error(f"Log streaming error: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to stream logs: {str(e)}")
+
+
+@app.get("/api/v1/logs/latest")
+async def get_latest_logs(limit: int = 50):
+    """
+    Get the latest log entries across all sessions.
+    Useful for displaying recent activity.
+    """
+    try:
+        log_dir = audit_log_dir()
+        
+        if not log_dir.exists():
+            return JSONResponse(content={"logs": []})
+        
+        # Get all log files sorted by modification time
+        log_files = sorted(log_dir.glob("*.jsonl"), key=lambda p: p.stat().st_mtime, reverse=True)
+        
+        all_logs = []
+        for log_file in log_files[:5]:  # Only check last 5 sessions
+            try:
+                with open(log_file, 'r') as f:
+                    for line in f:
+                        if line.strip():
+                            all_logs.append(json.loads(line))
+            except Exception:
+                pass
+        
+        # Sort by timestamp and limit
+        all_logs.sort(key=lambda x: x.get('timestamp', ''), reverse=True)
+        
+        return JSONResponse(content={
+            "logs": all_logs[:limit],
+            "total": len(all_logs)
+        })
+        
+    except Exception as e:
+        logger.error(f"Error fetching latest logs: {e}")
+        raise HTTPException(status_code=500, detail=f"Failed to fetch logs: {str(e)}")
+
+
+@app.post("/api/v1/upload-repo")
+async def upload_repository(file: UploadFile = File(...)):
+    """
+    Upload a repository as a ZIP file for analysis.
+    Returns the repo entry, which GET /api/v1/repos lists from then on.
+    """
+    if not file.filename or not file.filename.lower().endswith('.zip'):
+        raise HTTPException(status_code=400, detail="Only ZIP files are supported")
+
+    content = await file.read()
+    if len(content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File too large. Maximum size is 50MB")
+
+    repo_id = f"repo_{uuid.uuid4().hex[:8]}"
+    repo_path = UPLOAD_DIR / repo_id
+    try:
+        try:
+            with zipfile.ZipFile(io.BytesIO(content)) as zip_ref:
+                members = zip_ref.namelist()
+                if not members:
+                    raise HTTPException(status_code=400, detail="The ZIP file is empty")
+                if not all(_safe_member(m) for m in members):
+                    raise HTTPException(status_code=400, detail="Invalid ZIP file structure")
+                zip_ref.extractall(repo_path)
+        except zipfile.BadZipFile:
+            raise HTTPException(status_code=400, detail="Invalid or corrupted ZIP file")
+
+        # GitHub-style zips wrap everything in one folder: lift it up, but only
+        # when that folder is the sole entry, so no top-level file is lost.
+        entries = list(repo_path.iterdir())
+        if len(entries) == 1 and entries[0].is_dir():
+            temp_dir = UPLOAD_DIR / f"{repo_id}_temp"
+            entries[0].rename(temp_dir)
+            repo_path.rmdir()
+            temp_dir.rename(repo_path)
+
+        repo_name = detect_repo_name(repo_path)
+        new_repo = {
+            "id": repo_id,
+            "name": repo_name,
+            "path": str(repo_path),
+            "description": f"Uploaded repository: {repo_name}",
+            "uploaded": True,
+        }
+        (UPLOAD_DIR / f"{repo_id}.json").write_text(json.dumps(new_repo), encoding="utf-8")
+        logger.info(f"Repository uploaded: {repo_name} at {repo_path}")
+        return new_repo
+
+    except HTTPException:
+        shutil.rmtree(repo_path, ignore_errors=True)
+        raise
+    except Exception as e:
         logger.error(f"Upload failed: {e}", exc_info=True)
-        # Cleanup on error
-        if 'repo_path' in locals() and repo_path.exists():
-            shutil.rmtree(repo_path, ignore_errors=True)
-        if 'zip_path' in locals() and zip_path.exists():
-            zip_path.unlink()
+        shutil.rmtree(repo_path, ignore_errors=True)
         raise HTTPException(status_code=500, detail=f"Upload failed: {str(e)}")
 
 
 @app.delete("/api/v1/repos/{repo_id}")
 async def delete_uploaded_repo(repo_id: str):
     """Delete an uploaded repository."""
+    if not REPO_ID_RE.match(repo_id):
+        raise HTTPException(status_code=400, detail="Invalid repository id")
+    repo_path = UPLOAD_DIR / repo_id
+    if not repo_path.is_dir():
+        raise HTTPException(status_code=404, detail="Repository not found")
     try:
-        repo_path = UPLOAD_DIR / repo_id
-        if not repo_path.exists():
-            raise HTTPException(status_code=404, detail="Repository not found")
-        
-        # Remove from agents cache if loaded
-        if str(repo_path) in _agents:
-            del _agents[str(repo_path)]
-        
-        # Delete directory
+        _agents.pop(str(repo_path), None)
         shutil.rmtree(repo_path)
-        
+        (UPLOAD_DIR / f"{repo_id}.json").unlink(missing_ok=True)
         logger.info(f"Deleted uploaded repository: {repo_id}")
         return {"status": "deleted", "repo_id": repo_id}
-        
-    except HTTPException:
-        raise
     except Exception as e:
         logger.error(f"Delete failed: {e}")
         raise HTTPException(status_code=500, detail=f"Delete failed: {str(e)}")
 
 
-# ── Static File Serving ──────────────────────────────────────────────────────
+# ── Frontend ─────────────────────────────────────────────────────────────────
+# The UI is the React app in web/. On Vercel it is built into public/ and served
+# by the CDN; locally, `npm run build` in web/ lets this server serve it too.
 
-static_dir = Path(__file__).parent
+ROOT_DIR = Path(__file__).resolve().parent.parent
+FRONTEND_DIR = next((d for d in (ROOT_DIR / "public", ROOT_DIR / "web" / "dist") if (d / "index.html").exists()), None)
 
-@app.get("/")
-async def read_index():
-    """Serve the main HTML interface."""
-    index_path = static_dir / "index.html"
-    if not index_path.exists():
-        raise HTTPException(status_code=404, detail="index.html not found")
-    return FileResponse(str(index_path))
+if FRONTEND_DIR is not None:
+    app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
+else:
+    @app.get("/")
+    async def no_frontend():
+        return JSONResponse({"message": "ArcSync API. Run the UI with `npm run dev` in web/, or build it with `npm run build`."})
 
-@app.get("/script.js")
-async def serve_script():
-    """Serve the JavaScript file."""
-    js_path = static_dir / "script.js"
-    if not js_path.exists():
-        raise HTTPException(status_code=404, detail="script.js not found")
-    return FileResponse(str(js_path), media_type="application/javascript")
-
-try:
-    app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
-except Exception as e:
-    logger.warning(f"Could not mount static files: {e}")
 
 if __name__ == "__main__":
     import uvicorn
