@@ -6,6 +6,10 @@ let selectedRepo = null;
 let repos = [];
 let isGenerating = false;
 let lastGeneratedSpec = null;
+let logsPanelOpen = false;
+let logsPollingInterval = null;
+let currentSessionId = null;
+let logCount = 0;
 
 // ── Global Error Handler ────────────────────────────────────────────────────
 window.addEventListener('unhandledrejection', (e) => {
@@ -550,4 +554,206 @@ function showToast(message, type = 'info') {
         toast.classList.add('opacity-0', 'translate-y-4');
         setTimeout(() => toast.remove(), 300);
     }, 4000);
+}
+
+// ── Live Logs Panel ─────────────────────────────────────────────────────────
+
+function toggleLogsPanel() {
+    logsPanelOpen = !logsPanelOpen;
+    const content = document.getElementById('logs-panel-content');
+    const icon = document.getElementById('logs-toggle-icon');
+    
+    if (logsPanelOpen) {
+        content.style.display = 'block';
+        icon.style.transform = 'rotate(180deg)';
+        startLogsPolling();
+    } else {
+        content.style.display = 'none';
+        icon.style.transform = 'rotate(0deg)';
+        stopLogsPolling();
+    }
+}
+
+function startLogsPolling() {
+    // Initial fetch
+    fetchLogs();
+    
+    // Poll every 2 seconds when generating, every 5 seconds otherwise
+    const interval = isGenerating ? 2000 : 5000;
+    
+    if (logsPollingInterval) {
+        clearInterval(logsPollingInterval);
+    }
+    
+    logsPollingInterval = setInterval(fetchLogs, interval);
+}
+
+function stopLogsPolling() {
+    if (logsPollingInterval) {
+        clearInterval(logsPollingInterval);
+        logsPollingInterval = null;
+    }
+}
+
+async function fetchLogs() {
+    try {
+        const endpoint = currentSessionId
+            ? `${API_BASE}/api/v1/logs/stream?session_id=${currentSessionId}`
+            : `${API_BASE}/api/v1/logs/latest?limit=50`;
+        
+        const res = await fetch(endpoint);
+        if (!res.ok) return;
+        
+        const data = await res.json();
+        
+        if (data.session_id && !currentSessionId) {
+            currentSessionId = data.session_id;
+        }
+        
+        renderLogs(data.logs || []);
+        updateLogStatus(data.logs?.length > 0);
+        
+    } catch (e) {
+        console.error('Failed to fetch logs:', e);
+    }
+}
+
+function renderLogs(logs) {
+    const container = document.getElementById('logs-container');
+    const countEl = document.getElementById('log-count');
+    
+    if (!logs || logs.length === 0) {
+        container.innerHTML = `
+            <div class="text-slate-500 text-center py-8">
+                <span class="material-symbols-outlined text-2xl mb-2 block opacity-50">pending</span>
+                No logs available yet
+            </div>
+        `;
+        logCount = 0;
+        if (countEl) countEl.textContent = '0';
+        return;
+    }
+    
+    logCount = logs.length;
+    if (countEl) countEl.textContent = logCount;
+    
+    // Render logs with visual indicators
+    container.innerHTML = logs.map(log => {
+        const timestamp = new Date(log.timestamp).toLocaleTimeString('en-US', {
+            hour12: false,
+            hour: '2-digit',
+            minute: '2-digit',
+            second: '2-digit'
+        });
+        
+        const taskName = log.task || 'Unknown Task';
+        const details = log.details || {};
+        
+        // Determine log type and color
+        let icon = 'info';
+        let color = 'text-blue-400';
+        let bgColor = 'bg-blue-500/10';
+        
+        if (taskName.includes('Context')) {
+            icon = 'account_tree';
+            color = 'text-green-400';
+            bgColor = 'bg-green-500/10';
+        } else if (taskName.includes('Scanning') || taskName.includes('Analyzing')) {
+            icon = 'search';
+            color = 'text-yellow-400';
+            bgColor = 'bg-yellow-500/10';
+        } else if (taskName.includes('Generating') || taskName.includes('Spec')) {
+            icon = 'auto_awesome';
+            color = 'text-purple-400';
+            bgColor = 'bg-purple-500/10';
+        } else if (taskName.includes('Error') || taskName.includes('Failed')) {
+            icon = 'error';
+            color = 'text-red-400';
+            bgColor = 'bg-red-500/10';
+        } else if (taskName.includes('Complete') || taskName.includes('Success')) {
+            icon = 'check_circle';
+            color = 'text-emerald-400';
+            bgColor = 'bg-emerald-500/10';
+        }
+        
+        // Format details for display
+        let detailsHtml = '';
+        if (Object.keys(details).length > 0) {
+            const keyDetails = [];
+            if (details.tech_stack) keyDetails.push(`Stack: ${details.tech_stack}`);
+            if (details.database) keyDetails.push(`DB: ${details.database}`);
+            if (details.files_indexed) keyDetails.push(`${details.files_indexed} files`);
+            if (details.key_files_read) keyDetails.push(`${details.key_files_read} key files`);
+            if (details.complexity) keyDetails.push(`Complexity: ${details.complexity}`);
+            if (details.verdict) keyDetails.push(`Verdict: ${details.verdict}`);
+            
+            if (keyDetails.length > 0) {
+                detailsHtml = `<div class="text-slate-500 text-[10px] mt-0.5 ml-6">${keyDetails.join(' • ')}</div>`;
+            }
+        }
+        
+        return `
+            <div class="flex items-start gap-2 py-1.5 px-2 rounded ${bgColor} hover:bg-slate-800/50 transition-colors">
+                <span class="text-[10px] text-slate-600 font-mono mt-0.5">${timestamp}</span>
+                <span class="material-symbols-outlined text-sm ${color} flex-shrink-0">${icon}</span>
+                <div class="flex-1 min-w-0">
+                    <div class="text-slate-200 leading-tight">${taskName}</div>
+                    ${detailsHtml}
+                </div>
+            </div>
+        `;
+    }).join('');
+    
+    // Auto-scroll to bottom
+    container.scrollTop = container.scrollHeight;
+}
+
+function updateLogStatus(hasLogs) {
+    const indicator = document.getElementById('log-status-indicator');
+    if (!indicator) return;
+    
+    if (isGenerating) {
+        indicator.className = 'h-2 w-2 rounded-full bg-green-500 animate-pulse';
+    } else if (hasLogs) {
+        indicator.className = 'h-2 w-2 rounded-full bg-blue-500';
+    } else {
+        indicator.className = 'h-2 w-2 rounded-full bg-slate-300';
+    }
+}
+
+function clearLogs() {
+    const container = document.getElementById('logs-container');
+    const countEl = document.getElementById('log-count');
+    
+    container.innerHTML = `
+        <div class="text-slate-500 text-center py-8">
+            <span class="material-symbols-outlined text-2xl mb-2 block opacity-50">pending</span>
+            Logs cleared
+        </div>
+    `;
+    
+    logCount = 0;
+    if (countEl) countEl.textContent = '0';
+    currentSessionId = null;
+}
+
+// Update the showLoadingState function to start logs polling
+const originalShowLoadingState = showLoadingState;
+function showLoadingState(active) {
+    originalShowLoadingState(active);
+    
+    if (active) {
+        // Start polling logs when generation starts
+        if (logsPanelOpen) {
+            startLogsPolling();
+        }
+        updateLogStatus(true);
+    } else {
+        // Slow down polling when generation completes
+        if (logsPanelOpen && logsPollingInterval) {
+            stopLogsPolling();
+            startLogsPolling(); // Restart with slower interval
+        }
+        updateLogStatus(false);
+    }
 }
