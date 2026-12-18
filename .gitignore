@@ -11,6 +11,8 @@ downloads/
 eggs/
 .eggs/
 lib/
+# ...but not the web UI's own source folder
+!web/src/lib/
 lib64/
 parts/
 sdist/
@@ -142,3 +144,12 @@ output_templates/*.docx
 
 # Test repositories (user-added repos for testing)
 test_repos/
+
+# Local tooling output
+.playwright-mcp/
+.impeccable/shots/
+.impeccable/review/
+.impeccable/mocks/
+uploaded_repos/repo_*
+
+.impeccable/questions/
