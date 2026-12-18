@@ -1,4 +1,5 @@
 import json
+import re
 import datetime
 import os
 from pathlib import Path
@@ -135,43 +136,65 @@ class IBMBobClient:
 
         return " + ".join(stack_parts) if stack_parts else "Unknown"
 
+    # Database drivers, by the package name a project declares or imports.
+    DATABASE_DRIVERS = [
+        ("MongoDB (Mongoose ODM)", ["mongoose"]),
+        ("MongoDB", ["mongodb", "pymongo", "motor", "mongoengine"]),
+        ("SQL (Prisma)", ["prisma", "@prisma/client"]),
+        ("SQL (SQLAlchemy)", ["sqlalchemy", "flask-sqlalchemy", "sqlmodel"]),
+        ("SQL (Sequelize)", ["sequelize"]),
+        ("SQL (TypeORM)", ["typeorm"]),
+        ("PostgreSQL", ["pg", "postgres", "psycopg", "psycopg2", "psycopg2-binary", "asyncpg"]),
+        ("MySQL", ["mysql", "mysql2", "pymysql", "mysqlclient"]),
+        ("SQLite", ["sqlite3", "better-sqlite3"]),
+        ("Redis", ["redis", "ioredis"]),
+        ("DynamoDB", ["@aws-sdk/client-dynamodb", "dynamodb", "pynamodb"]),
+    ]
+
     def _detect_database(self):
-        """Detect database type from code patterns and dependencies."""
-        all_content = ""
+        """Detect the database from declared dependencies, then from imports.
+
+        Matches whole package names only: a word such as "mongo" in a comment
+        or string, or the letters "pg" inside another word, says nothing about
+        the database a project uses.
+        """
+        declared = set()
+        pkg_file = self.repo_path / "package.json"
+        if pkg_file.exists():
+            pkg = self._read_json(pkg_file)
+            for key in ("dependencies", "devDependencies"):
+                declared.update(name.lower() for name in pkg.get(key, {}) or {})
+        req_file = self.repo_path / "requirements.txt"
+        if req_file.exists():
+            for line in req_file.read_text(errors='ignore').splitlines():
+                name = re.split(r"[\s<>=!~\[;#]", line.strip(), maxsplit=1)[0].lower()
+                if name:
+                    declared.add(name)
+
+        imported = set()
+        import_re = re.compile(
+            r"""require\(\s*['"]([@\w./-]+)['"]\s*\)"""
+            r"""|^\s*import\s+(?:[\w{}*,\s]+\s+from\s+)?['"]([@\w./-]+)['"]"""
+            r"""|^\s*(?:from|import)\s+([\w.]+)""",
+            re.MULTILINE,
+        )
         for f in self._get_code_files():
+            if Path(f).suffix not in ('.py', '.js', '.ts', '.jsx', '.tsx'):
+                continue
             try:
-                content = (self.repo_path / f).read_text(errors='ignore')[:2000]
-                all_content += content.lower() + "\n"
+                content = (self.repo_path / f).read_text(errors='ignore')
             except Exception:
-                pass
+                continue
+            for match in import_re.finditer(content):
+                name = next(g for g in match.groups() if g)
+                imported.add(name.lower())
+                imported.add(name.lower().split(".")[0])
 
-        # Also check dependencies
-        if (self.repo_path / "package.json").exists():
-            pkg = self._read_json(self.repo_path / "package.json")
-            deps = " ".join(pkg.get("dependencies", {}).keys())
-            all_content += deps.lower()
-        if (self.repo_path / "requirements.txt").exists():
-            all_content += (self.repo_path / "requirements.txt").read_text(errors='ignore').lower()
-
-        if "mongoose" in all_content or "mongodb" in all_content or "mongo" in all_content:
-            return "MongoDB (Mongoose ODM)"
-        elif "sqlalchemy" in all_content:
-            return "SQL (SQLAlchemy)"
-        elif "sequelize" in all_content:
-            return "SQL (Sequelize)"
-        elif "prisma" in all_content:
-            return "SQL/NoSQL (Prisma)"
-        elif "pg" in all_content or "postgres" in all_content:
-            return "PostgreSQL"
-        elif "mysql" in all_content:
-            return "MySQL"
-        elif "sqlite" in all_content:
-            return "SQLite"
-        elif "redis" in all_content:
-            return "Redis"
-        elif "dynamodb" in all_content:
-            return "DynamoDB"
-        return "Unknown"
+        for found in (declared, imported):
+            for label, packages in self.DATABASE_DRIVERS:
+                if any(p in found for p in packages):
+                    return label
+        return "No database detected"
 
     def _extract_dependencies(self):
         """Extract dependency list from manifest files."""
@@ -229,15 +252,21 @@ class IBMBobClient:
         """Detect API endpoint patterns from route files."""
         patterns = []
         for f in self._get_code_files():
-            fname = f.lower()
-            if any(p in fname for p in ['route', 'controller', 'handler', 'api', 'endpoint']):
+            # Routes live wherever the app defines them (static/server.py here),
+            # so scan every source file, not only ones named like routes.
+            if Path(f).suffix in ('.py', '.js', '.ts', '.jsx', '.tsx') and not self._is_test_file(f):
                 try:
                     content = (self.repo_path / f).read_text(errors='ignore')
+                    # Example routes in comments are not endpoints
+                    content = "\n".join(
+                        line for line in content.splitlines()
+                        if not line.lstrip().startswith(("#", "//", "*"))
+                    )
                     # Look for Express/FastAPI route patterns
                     import re
                     # Express: router.get('/path', ...) or app.post('/path', ...)
                     express_routes = re.findall(
-                        r'(?:router|app)\.(get|post|put|patch|delete)\s*\(\s*[\'"]([^\'"]+)[\'"]',
+                        r'(?<!@)\b(?:router|app)\.(get|post|put|patch|delete)\s*\(\s*[\'"]([^\'"]+)[\'"]',
                         content, re.IGNORECASE
                     )
                     for method, path in express_routes:
@@ -253,6 +282,17 @@ class IBMBobClient:
                 except Exception:
                     pass
         return patterns
+
+    @staticmethod
+    def _is_test_file(rel_path):
+        """True for test code, whose route calls exercise endpoints rather than define them."""
+        path = Path(rel_path)
+        name = path.name.lower()
+        return (
+            any(part.lower() in ("tests", "test", "__tests__", "spec") for part in path.parts[:-1])
+            or name.startswith("test_")
+            or path.stem.lower().endswith(("_test", ".test", ".spec"))
+        )
 
     def _read_json(self, path):
         """Safely read a JSON file."""
