@@ -150,3 +150,56 @@ def test_parse_prefers_not_feasible_over_its_substring():
 def test_parse_reads_complexity_without_backticks():
     parsed = server.parse_spec_response("**Complexity:** 8/13")
     assert parsed["complexity"] == "8/13"
+
+
+def test_indexer_skips_bundled_packages_and_nested_repos(tmp_path):
+    """On Vercel, 'ArcSync (Self)' sits next to _vendor/ (installed packages);
+    those and the nested sample repos must not count as the project's code."""
+    from integrations.ibm_bob_client import IBMBobClient
+
+    (tmp_path / "app.py").write_text("print('mine')\n")
+    for d in ("_vendor/fastapi", "site-packages/x", "sample_repos/shop", "uploaded_repos/repo_1"):
+        (tmp_path / d).mkdir(parents=True)
+        (tmp_path / d / "lib.py").write_text("x = 1\n")
+
+    client = IBMBobClient.__new__(IBMBobClient)
+    client.repo_path = tmp_path
+    assert client._get_code_files() == ["app.py"]
+
+
+def _bob_client(path):
+    from integrations.ibm_bob_client import IBMBobClient
+    client = IBMBobClient.__new__(IBMBobClient)
+    client.repo_path = path
+    return client
+
+
+def test_database_comes_from_dependencies_not_stray_words(tmp_path):
+    """'mongo' in a string and 'pg' inside other words used to count as a database."""
+    (tmp_path / "requirements.txt").write_text("fastapi>=0.1\nrequests\n")
+    (tmp_path / "app.py").write_text(
+        'DESCRIPTION = "Talks to a MongoDB e-commerce API"\nupgrade = "pgdn"\n'
+    )
+    assert _bob_client(tmp_path)._detect_database() == "No database detected"
+
+    (tmp_path / "requirements.txt").write_text("fastapi\nSQLAlchemy>=2.0\n")
+    assert _bob_client(tmp_path)._detect_database() == "SQL (SQLAlchemy)"
+
+
+def test_database_detected_from_imports(tmp_path):
+    (tmp_path / "db.js").write_text("const mongoose = require('mongoose');\n")
+    assert _bob_client(tmp_path)._detect_database() == "MongoDB (Mongoose ODM)"
+
+
+def test_endpoints_found_in_any_file_once_each_and_not_in_tests_or_comments(tmp_path):
+    (tmp_path / "server.py").write_text(
+        "# Example: @app.get('/not-a-route')\n"
+        "@app.get('/api/items')\nasync def items(): ...\n"
+        "@app.post('/api/items')\nasync def add(): ...\n"
+    )
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_server.py").write_text("@app.get('/fake')\n")
+    eps = _bob_client(tmp_path)._detect_api_patterns()
+    assert sorted((e["method"], e["path"]) for e in eps) == [
+        ("GET", "/api/items"), ("POST", "/api/items"),
+    ]
