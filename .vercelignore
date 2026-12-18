@@ -34,8 +34,9 @@ test_*.py
 *.txt
 !requirements.txt
 
-# Sample repos (too large for deployment)
-sample_repos/
+# Sample repos: ship only the small demo shop the UI's examples are written for
+sample_repos/*
+!sample_repos/ecommerce-api/
 uploaded_repos/
 test_repos/
 

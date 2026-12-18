@@ -150,3 +150,18 @@ def test_parse_prefers_not_feasible_over_its_substring():
 def test_parse_reads_complexity_without_backticks():
     parsed = server.parse_spec_response("**Complexity:** 8/13")
     assert parsed["complexity"] == "8/13"
+
+
+def test_indexer_skips_bundled_packages_and_nested_repos(tmp_path):
+    """On Vercel, 'ArcSync (Self)' sits next to _vendor/ (installed packages);
+    those and the nested sample repos must not count as the project's code."""
+    from integrations.ibm_bob_client import IBMBobClient
+
+    (tmp_path / "app.py").write_text("print('mine')\n")
+    for d in ("_vendor/fastapi", "site-packages/x", "sample_repos/shop", "uploaded_repos/repo_1"):
+        (tmp_path / d).mkdir(parents=True)
+        (tmp_path / d / "lib.py").write_text("x = 1\n")
+
+    client = IBMBobClient.__new__(IBMBobClient)
+    client.repo_path = tmp_path
+    assert client._get_code_files() == ["app.py"]

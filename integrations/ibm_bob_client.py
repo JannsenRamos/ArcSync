@@ -13,7 +13,13 @@ CODE_EXTENSIONS = {
 # Directories to skip
 SKIP_DIRS = {
     'node_modules', '.git', '__pycache__', '.venv', 'venv', 'env',
-    '.next', 'dist', 'build', '.cache', 'coverage', '.idea', '.vscode'
+    '.next', 'dist', 'build', '.cache', 'coverage', '.idea', '.vscode',
+    # Installed packages: Vercel bundles them into _vendor/ next to the app
+    '_vendor', 'site-packages', '.vercel',
+    # Local tool caches
+    '.pytest_cache', '.playwright-mcp', '.impeccable',
+    # Other repositories that live inside this one; analyze them on their own
+    'sample_repos', 'test_repos', 'uploaded_repos',
 }
 
 # Key file patterns for architectural analysis
